@@ -1,4 +1,4 @@
-# EMusic: continuous VA conditioning by MusicGen behavior distillation
+# Vid2emoMuse: continuous VA conditioning by MusicGen behavior distillation
 
 This implementation uses the existing DEAM captions unchanged. A residual
 emotion-injection Transformer adapter is trained while MusicGen-medium, its
@@ -38,10 +38,10 @@ between sequential teacher/student forwards; only the adapter is wrapped in DDP.
 ## Server setup
 
 Use the existing `genmusic` environment on the two 48 GB A6000 GPUs. No EmotiCrafter
-environment installation is needed. Put this project at the server's EMusic root:
+environment installation is needed. Put this project at the server's Vid2emoMuse root:
 
 ```text
-EMusic/
+Vid2emoMuse/
   audiocraft/
   EmotiCrafter/
   DEAM/deam_annotation.csv
@@ -50,7 +50,7 @@ EMusic/
   models/musicgen-medium/compression_state_dict.bin
   models/t5-base/                  (tokenizer + config + pretrained weights)
   configs/va_kd.json
-  emusic/
+  Vid2emoMuse/
   scripts/
 ```
 
