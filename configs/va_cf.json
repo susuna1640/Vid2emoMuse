@@ -1,0 +1,72 @@
+{
+  "seed": 42,
+  "data": {
+    "csv": "DEAM/deam_annotation.csv",
+    "audio_dir": "DEAM/DEAM_processed",
+    "splits": "data/va_cf/splits.json",
+    "cache_dir": "data/va_cf/feature_cache",
+    "ratios": [
+      0.8,
+      0.1,
+      0.1
+    ],
+    "duration": 30.0,
+    "condition_audio_dir": null,
+    "condition_suffix": "_condition"
+  },
+  "model": {
+    "musicgen": "models/musicgen-melody",
+    "t5": "models/t5-base",
+    "precision": "bf16",
+    "checkpointing": "torch",
+    "disable_demucs": true
+  },
+  "adapter": {
+    "hidden_dim": 512,
+    "num_layers": 6,
+    "num_heads": 8,
+    "ffn_multiplier": 4,
+    "max_positions": 512,
+    "residual_scale": 1.0,
+    "dropout": 0.1,
+    "emotion_num_tokens": 4,
+    "emotion_num_frequencies": 16,
+    "emotion_mlp_multiplier": 2,
+    "emotion_dropout": 0.1
+  },
+  "cf_training": {
+    "output_dir": "checkpoints/va_cf",
+    "epochs": 20,
+    "batch_size": 1,
+    "gradient_accumulation": 4,
+    "lr": 0.0001,
+    "weight_decay": 1e-05,
+    "max_grad_norm": 1.0,
+    "lambda_cf": 0.5,
+    "cf_margin": 0.05,
+    "cf_min_delta": 0.5,
+    "cf_mode": "decoupled",
+    "cf_loss_type": "margin",
+    "cf_beta": 10.0,
+    "loss_chunk_size": 256,
+    "log_every": 10,
+    "num_workers": 0,
+    "tensorboard": true,
+    "early_stopping_patience": 6,
+    "early_stopping_min_delta": 0.0005
+  },
+  "generation": {
+    "duration": 15.0,
+    "cfg_coef": 3.0,
+    "temperature": 1.0,
+    "top_k": 250,
+    "seed": 1234,
+    "grid_values": [
+      -0.4,
+      -0.2,
+      0.0,
+      0.2,
+      0.4
+    ]
+  }
+}

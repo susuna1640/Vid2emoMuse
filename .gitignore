@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/va_kd/
+data/va_mert/
+checkpoints/
+outputs/
+models/
+*.wav
+.docx
