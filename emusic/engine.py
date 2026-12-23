@@ -345,7 +345,7 @@ def reduce_cf_metrics(sums, device):
 
 
 @torch.no_grad()
-def evaluate_counterfactual(model, adapter, loader, cache, device, dtype, config, all_rows=None):
+def evaluate_counterfactual(model, adapter, loader, cache, device, dtype, config, all_rows=None, max_batches=0):
     """Deterministic evaluation measuring real-audio CE and separate V / A counterfactual gaps."""
     adapter.eval()
     settings = config["cf_training"]
@@ -369,7 +369,9 @@ def evaluate_counterfactual(model, adapter, loader, cache, device, dtype, config
         values = values[offset:] + values[:offset]
         shuffled = {row["song_id"]: va for row, va in zip(all_rows, values)}
 
-    for rows in loader:
+    for batch_idx, rows in enumerate(loader):
+        if max_batches and batch_idx >= max_batches:
+            break
         batch = prepare_batch(rows, cache, device, dtype)
         cf_v, _ = sample_counterfactual_va(batch["va"], min_delta=settings["cf_min_delta"],
                                            mode="valence", deterministic=True)

@@ -25,6 +25,7 @@ def parse_args():
     parser.add_argument("--cf-mode", choices=["decoupled", "valence", "arousal", "both"])
     parser.add_argument("--cf-loss-type", choices=["margin", "dpo"])
     parser.add_argument("--max-steps", type=int, default=0)
+    parser.add_argument("--max-val-batches", type=int, default=0)
     parser.add_argument("--resume", default="")
     parser.add_argument("--evaluate-only", action="store_true")
     parser.add_argument("--checkpoint", default="")
@@ -273,6 +274,7 @@ def main():
             train_metrics = reduce_cf_metrics(totals, device)
             val_metrics = evaluate_counterfactual(
                 model, adapter, val_loader, cache, device, dtype, config,
+                max_batches=args.max_val_batches,
             )["student"]
             best, bad_epochs, improved = update_early_stopping(
                 best, bad_epochs, val_metrics["loss"], min_delta=min_delta,

@@ -147,7 +147,8 @@ class VATextAdapter(nn.Module):
     def __init__(self, text_dim, hidden_dim=512, num_layers=6, num_heads=8,
                  ffn_multiplier=4, max_positions=512, residual_scale=1.0,
                  dropout=0.1, emotion_num_tokens=4, emotion_num_frequencies=16,
-                 emotion_mlp_multiplier=2, emotion_dropout=None):
+                 emotion_mlp_multiplier=2, emotion_dropout=None,
+                 max_residual_ratio=None):
         super().__init__()
         if min(text_dim, hidden_dim, num_layers, num_heads, ffn_multiplier, max_positions) < 1:
             raise ValueError("Adapter dimensions and layer counts must be positive")
@@ -171,9 +172,13 @@ class VATextAdapter(nn.Module):
             emotion_num_frequencies=emotion_num_frequencies,
             emotion_mlp_multiplier=emotion_mlp_multiplier,
             emotion_dropout=emotion_dropout,
+            max_residual_ratio=max_residual_ratio,
         )
+        if max_residual_ratio is not None and max_residual_ratio <= 0:
+            raise ValueError("max_residual_ratio must be positive when set")
         self.text_dim = text_dim
         self.residual_scale = residual_scale
+        self.max_residual_ratio = max_residual_ratio
         self.max_positions = max_positions
         self.valence_encoder = EmotionScalarMLP(
             hidden_dim=hidden_dim,
@@ -233,7 +238,13 @@ class VATextAdapter(nn.Module):
                 hidden, mask, safe_key_padding_mask, valence, arousal,
                 valence_scale=valence_scale, arousal_scale=arousal_scale,
             )
-        delta = self.output_projection(self.output_norm(hidden)).to(text.dtype)
+        delta_fp32 = self.output_projection(self.output_norm(hidden))
+        if self.max_residual_ratio is not None:
+            cap_sq = (float(self.max_residual_ratio) ** 2) * text.float().square().sum(dim=-1, keepdim=True)
+            delta_sq = delta_fp32.square().sum(dim=-1, keepdim=True)
+            scale = torch.rsqrt(1.0 + delta_sq / (cap_sq + 1e-8))
+            delta_fp32 = delta_fp32 * scale
+        delta = delta_fp32.to(text.dtype)
         active = mask.to(device=text.device, dtype=text.dtype).unsqueeze(-1)
         if enabled is not None:
             active = active * enabled.to(device=text.device, dtype=text.dtype)[:, None, None]
