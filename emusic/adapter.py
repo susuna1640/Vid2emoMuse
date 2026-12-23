@@ -290,12 +290,129 @@ class VAConditioningProvider(nn.Module):
         base_tokens, va, enabled = tokenized
         conditions = dict(self.base(base_tokens))
         text, mask = conditions["description"]
-        conditions["description"] = (
-            self.adapter(
-                text, va, mask, enabled,
-                valence_scale=self.valence_scale,
-                arousal_scale=self.arousal_scale,
-            ),
-            mask,
+        adapted = self.adapter(
+            text, va, mask, enabled,
+            valence_scale=self.valence_scale,
+            arousal_scale=self.arousal_scale,
         )
+        if isinstance(adapted, tuple):
+            conditions["description"] = adapted
+        else:
+            conditions["description"] = (adapted, mask)
         return conditions
+
+
+class EmotionContextBlock(nn.Module):
+    """Cross-attend decoupled emotion tokens to read-only neutral text context."""
+
+    def __init__(self, hidden_dim, num_heads, ffn_multiplier=4, dropout=0.1):
+        super().__init__()
+        self.self_norm = nn.LayerNorm(hidden_dim)
+        self.self_attn = nn.MultiheadAttention(hidden_dim, num_heads, dropout=dropout, batch_first=True)
+        self.cross_norm = nn.LayerNorm(hidden_dim)
+        self.ctx_norm = nn.LayerNorm(hidden_dim)
+        self.cross_attn = nn.MultiheadAttention(hidden_dim, num_heads, dropout=dropout, batch_first=True)
+        self.ffn_norm = nn.LayerNorm(hidden_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim * ffn_multiplier),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * ffn_multiplier, hidden_dim),
+            nn.Dropout(dropout),
+        )
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, emo, text_ctx, text_key_padding_mask):
+        q = self.self_norm(emo)
+        sa, _ = self.self_attn(q, q, q, need_weights=False)
+        emo = emo + self.dropout(sa)
+
+        cq = self.cross_norm(emo)
+        ckv = self.ctx_norm(text_ctx)
+        ca, _ = self.cross_attn(cq, ckv, ckv, key_padding_mask=text_key_padding_mask, need_weights=False)
+        emo = emo + self.dropout(ca)
+
+        emo = emo + self.ffn(self.ffn_norm(emo))
+        return emo
+
+
+class NonIntrusiveVAAdapter(nn.Module):
+    """Non-intrusive decoupled V-A token injector: keeps frozen C_text 100% intact
+    and appends K_v + K_a continuous emotion tokens along the sequence dimension.
+    """
+
+    def __init__(self, text_dim, hidden_dim=512, num_layers=2, num_heads=8,
+                 ffn_multiplier=4, dropout=0.1, emotion_num_tokens=4,
+                 emotion_num_frequencies=16, emotion_mlp_multiplier=2,
+                 emotion_dropout=None, output_scale=1.0):
+        super().__init__()
+        emotion_dropout = dropout if emotion_dropout is None else emotion_dropout
+        self.settings = dict(
+            text_dim=text_dim,
+            hidden_dim=hidden_dim,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            ffn_multiplier=ffn_multiplier,
+            dropout=dropout,
+            emotion_num_tokens=emotion_num_tokens,
+            emotion_num_frequencies=emotion_num_frequencies,
+            emotion_mlp_multiplier=emotion_mlp_multiplier,
+            emotion_dropout=emotion_dropout,
+            output_scale=output_scale,
+        )
+        self.text_dim = text_dim
+        self.emotion_num_tokens = emotion_num_tokens
+        self.total_emo_tokens = 2 * emotion_num_tokens
+        self.output_scale = float(output_scale)
+
+        self.valence_encoder = EmotionScalarMLP(
+            hidden_dim=hidden_dim,
+            num_tokens=emotion_num_tokens,
+            num_frequencies=emotion_num_frequencies,
+            mlp_multiplier=emotion_mlp_multiplier,
+            dropout=emotion_dropout,
+        )
+        self.arousal_encoder = EmotionScalarMLP(
+            hidden_dim=hidden_dim,
+            num_tokens=emotion_num_tokens,
+            num_frequencies=emotion_num_frequencies,
+            mlp_multiplier=emotion_mlp_multiplier,
+            dropout=emotion_dropout,
+        )
+        self.emo_pos_emb = nn.Parameter(torch.randn(1, self.total_emo_tokens, hidden_dim) * 0.02)
+        self.text_ctx_proj = nn.Linear(text_dim, hidden_dim)
+        self.blocks = nn.ModuleList(
+            EmotionContextBlock(hidden_dim, num_heads, ffn_multiplier, dropout=dropout)
+            for _ in range(num_layers)
+        )
+        self.output_norm = nn.LayerNorm(hidden_dim)
+        self.output_projection = nn.Linear(hidden_dim, text_dim)
+        nn.init.zeros_(self.output_projection.weight)
+        nn.init.zeros_(self.output_projection.bias)
+
+    def forward(self, text, va, mask, enabled=None, valence_scale=1.0, arousal_scale=1.0):
+        mask = mask.to(device=text.device, dtype=torch.bool)
+        va = va.to(device=text.device, dtype=torch.float32)
+        bsz = text.shape[0]
+        f_v = self.valence_encoder(va[:, :1]) * float(valence_scale)
+        f_a = self.arousal_encoder(va[:, 1:2]) * float(arousal_scale)
+        emo = torch.cat([f_v, f_a], dim=1) + self.emo_pos_emb
+
+        if text.shape[1] > 0:
+            text_ctx = self.text_ctx_proj(text.float()) * mask.unsqueeze(-1).to(dtype=torch.float32)
+            safe_mask = mask.clone()
+            safe_mask[~safe_mask.any(dim=1), 0] = True
+            safe_kpm = ~safe_mask
+            for block in self.blocks:
+                emo = block(emo, text_ctx, safe_kpm)
+
+        c_emo = (self.output_projection(self.output_norm(emo)) * self.output_scale).to(text.dtype)
+        emo_mask = torch.ones((bsz, self.total_emo_tokens), device=text.device, dtype=torch.bool)
+        if enabled is not None:
+            en = enabled.to(device=text.device, dtype=torch.bool)
+            emo_mask = emo_mask & en[:, None]
+            c_emo = c_emo * en.to(dtype=text.dtype)[:, None, None]
+
+        out_text = torch.cat([text, c_emo], dim=1)
+        out_mask = torch.cat([mask, emo_mask], dim=1)
+        return out_text, out_mask
