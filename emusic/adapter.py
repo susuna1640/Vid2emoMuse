@@ -268,12 +268,13 @@ class VAConditioningProvider(nn.Module):
     A real [0, 0] VA input remains an enabled, neutral emotion condition.
     """
 
-    def __init__(self, base, adapter, valence_scale=1.0, arousal_scale=1.0):
+    def __init__(self, base, adapter, valence_scale=1.0, arousal_scale=1.0, use_rhythm=True):
         super().__init__()
         self.base = base
         self.adapter = adapter
         self.valence_scale = valence_scale
         self.arousal_scale = arousal_scale
+        self.use_rhythm = bool(use_rhythm)
 
     @property
     def conditioners(self):
@@ -281,7 +282,10 @@ class VAConditioningProvider(nn.Module):
 
     def tokenize(self, attributes):
         parsed = [parse_va(item.text.get("va")) for item in attributes]
-        device = next(self.adapter.parameters()).device
+        if self.adapter is not None:
+            device = next(self.adapter.parameters()).device
+        else:
+            device = next(self.base.parameters()).device
         va = torch.tensor([value for value, _ in parsed], device=device)
         enabled = torch.tensor([active for _, active in parsed], dtype=torch.bool, device=device)
         return self.base.tokenize(attributes), va, enabled
@@ -289,16 +293,20 @@ class VAConditioningProvider(nn.Module):
     def forward(self, tokenized):
         base_tokens, va, enabled = tokenized
         conditions = dict(self.base(base_tokens))
-        text, mask = conditions["description"]
-        adapted = self.adapter(
-            text, va, mask, enabled,
-            valence_scale=self.valence_scale,
-            arousal_scale=self.arousal_scale,
-        )
-        if isinstance(adapted, tuple):
-            conditions["description"] = adapted
-        else:
-            conditions["description"] = (adapted, mask)
+        if not self.use_rhythm and "self_wav" in conditions:
+            sw, sw_mask = conditions["self_wav"]
+            conditions["self_wav"] = (torch.zeros_like(sw), torch.zeros_like(sw_mask))
+        if self.adapter is not None:
+            text, mask = conditions["description"]
+            adapted = self.adapter(
+                text, va, mask, enabled,
+                valence_scale=self.valence_scale,
+                arousal_scale=self.arousal_scale,
+            )
+            if isinstance(adapted, tuple):
+                conditions["description"] = adapted
+            else:
+                conditions["description"] = (adapted, mask)
         return conditions
 
 
@@ -397,6 +405,124 @@ class NonIntrusiveVAAdapter(nn.Module):
         f_v = self.valence_encoder(va[:, :1]) * float(valence_scale)
         f_a = self.arousal_encoder(va[:, 1:2]) * float(arousal_scale)
         emo = torch.cat([f_v, f_a], dim=1) + self.emo_pos_emb
+
+        if text.shape[1] > 0:
+            text_ctx = self.text_ctx_proj(text.float()) * mask.unsqueeze(-1).to(dtype=torch.float32)
+            safe_mask = mask.clone()
+            safe_mask[~safe_mask.any(dim=1), 0] = True
+            safe_kpm = ~safe_mask
+            for block in self.blocks:
+                emo = block(emo, text_ctx, safe_kpm)
+
+        c_emo = (self.output_projection(self.output_norm(emo)) * self.output_scale).to(text.dtype)
+        emo_mask = torch.ones((bsz, self.total_emo_tokens), device=text.device, dtype=torch.bool)
+        if enabled is not None:
+            en = enabled.to(device=text.device, dtype=torch.bool)
+            emo_mask = emo_mask & en[:, None]
+            c_emo = c_emo * en.to(dtype=text.dtype)[:, None, None]
+
+        out_text = torch.cat([text, c_emo], dim=1)
+        out_mask = torch.cat([mask, emo_mask], dim=1)
+        return out_text, out_mask
+
+
+class JointVAMLP(nn.Module):
+    """Encode coupled (valence, arousal) pair jointly into num_tokens embeddings."""
+
+    def __init__(self, hidden_dim, num_tokens=1, num_frequencies=16,
+                 mlp_multiplier=2, dropout=0.1):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_tokens = num_tokens
+        self.num_frequencies = num_frequencies
+        if num_frequencies > 0:
+            freqs = torch.logspace(math.log10(0.5), math.log10(4.0), num_frequencies) * math.pi
+        else:
+            freqs = torch.empty(0)
+        self.register_buffer("frequencies", freqs, persistent=False)
+        in_dim = 2 * (1 + 2 * num_frequencies)
+        mlp_dim = hidden_dim * mlp_multiplier
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, mlp_dim),
+            nn.SiLU(),
+            nn.LayerNorm(mlp_dim),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_dim, mlp_dim),
+            nn.SiLU(),
+            nn.LayerNorm(mlp_dim),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_dim, num_tokens * hidden_dim),
+        )
+        self.slot_embedding = nn.Parameter(torch.empty(1, num_tokens, hidden_dim))
+        nn.init.normal_(self.slot_embedding, std=0.02)
+        self.output_norm = nn.LayerNorm(hidden_dim)
+
+    def _encode_scalar(self, scalar):
+        scalar = scalar.float()
+        if self.num_frequencies == 0:
+            return scalar
+        angles = scalar * self.frequencies.to(device=scalar.device, dtype=scalar.dtype).unsqueeze(0)
+        return torch.cat([scalar, torch.sin(angles), torch.cos(angles)], dim=-1)
+
+    def forward(self, va):
+        fv = self._encode_scalar(va[:, :1])
+        fa = self._encode_scalar(va[:, 1:2])
+        features = torch.cat([fv, fa], dim=-1)
+        tokens = self.net(features).view(features.shape[0], self.num_tokens, self.hidden_dim)
+        return self.output_norm(tokens + self.slot_embedding.to(dtype=tokens.dtype))
+
+
+class NonIntrusiveJointVAAdapter(nn.Module):
+    """Ablation variant: jointly encodes (V, A) into a single (or K) coupled token(s)
+    and appends non-intrusively to frozen C_text.
+    """
+
+    def __init__(self, text_dim, hidden_dim=512, num_layers=2, num_heads=8,
+                 ffn_multiplier=4, dropout=0.1, emotion_num_tokens=1,
+                 emotion_num_frequencies=16, emotion_mlp_multiplier=2,
+                 emotion_dropout=None, output_scale=1.0):
+        super().__init__()
+        emotion_dropout = dropout if emotion_dropout is None else emotion_dropout
+        self.settings = dict(
+            text_dim=text_dim,
+            hidden_dim=hidden_dim,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            ffn_multiplier=ffn_multiplier,
+            dropout=dropout,
+            emotion_num_tokens=emotion_num_tokens,
+            emotion_num_frequencies=emotion_num_frequencies,
+            emotion_mlp_multiplier=emotion_mlp_multiplier,
+            emotion_dropout=emotion_dropout,
+            output_scale=output_scale,
+        )
+        self.text_dim = text_dim
+        self.total_emo_tokens = emotion_num_tokens
+        self.output_scale = float(output_scale)
+        self.joint_encoder = JointVAMLP(
+            hidden_dim=hidden_dim,
+            num_tokens=emotion_num_tokens,
+            num_frequencies=emotion_num_frequencies,
+            mlp_multiplier=emotion_mlp_multiplier,
+            dropout=emotion_dropout,
+        )
+        self.emo_pos_emb = nn.Parameter(torch.randn(1, self.total_emo_tokens, hidden_dim) * 0.02)
+        self.text_ctx_proj = nn.Linear(text_dim, hidden_dim)
+        self.blocks = nn.ModuleList(
+            EmotionContextBlock(hidden_dim, num_heads, ffn_multiplier, dropout=dropout)
+            for _ in range(num_layers)
+        )
+        self.output_norm = nn.LayerNorm(hidden_dim)
+        self.output_projection = nn.Linear(hidden_dim, text_dim)
+        nn.init.zeros_(self.output_projection.weight)
+        nn.init.zeros_(self.output_projection.bias)
+
+    def forward(self, text, va, mask, enabled=None, valence_scale=1.0, arousal_scale=1.0):
+        mask = mask.to(device=text.device, dtype=torch.bool)
+        va = va.to(device=text.device, dtype=torch.float32)
+        scaled_va = torch.stack([va[:, 0] * float(valence_scale), va[:, 1] * float(arousal_scale)], dim=-1)
+        bsz = text.shape[0]
+        emo = self.joint_encoder(scaled_va) + self.emo_pos_emb
 
         if text.shape[1] > 0:
             text_ctx = self.text_ctx_proj(text.float()) * mask.unsqueeze(-1).to(dtype=torch.float32)

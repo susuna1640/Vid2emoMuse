@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train V3: Non-Intrusive Decoupled V-A Token Concat + MusicGen-Melody LoRA (Pure CE)."""
+"""Train V3 & Ablations: Non-Intrusive Decoupled V-A Token Concat + MusicGen-Melody LoRA (Pure CE)."""
 
 import argparse
 import json
@@ -19,27 +19,61 @@ def parse_args():
     p.add_argument("--epochs", type=int)
     p.add_argument("--max-steps", type=int, default=0)
     p.add_argument("--max-val-batches", type=int, default=0)
+    p.add_argument("--no-resume", action="store_true")
     return p.parse_args()
 
 
-def compute_ce_step(model, adapter, batch, settings, va=None, enabled=None):
+def build_adapter(config, text_dim, device):
+    from emusic.adapter import (
+        NonIntrusiveJointVAAdapter,
+        NonIntrusiveVAAdapter,
+        VATextAdapter,
+    )
+
+    abl = config.get("ablation", {})
+    if not abl.get("use_va_adapter", True):
+        return None
+    mode = abl.get("adapter_mode", "non_intrusive")
+    cfg = dict(config.get("adapter", {}))
+    if mode == "non_intrusive":
+        return NonIntrusiveVAAdapter(text_dim=text_dim, **cfg).to(device)
+    if mode == "non_intrusive_joint":
+        return NonIntrusiveJointVAAdapter(text_dim=text_dim, **cfg).to(device)
+    if mode == "intrusive":
+        return VATextAdapter(text_dim=text_dim, **cfg).to(device)
+    raise ValueError(f"Unknown adapter_mode: {mode}")
+
+
+def compute_ce_step(model, adapter, batch, settings, use_rhythm=True, va=None, enabled=None):
     from emusic.engine import predictions
     from emusic.losses import audio_token_cross_entropy
 
     text, mask = batch["neutral"]
-    use_va = batch["va"] if va is None else va
-    cond_text, cond_mask = adapter(text, use_va, mask, enabled=enabled)
-    output = predictions(model, batch["tokens"], (cond_text, cond_mask), self_wav=batch.get("self_wav"))
+    if adapter is not None:
+        use_va = batch["va"] if va is None else va
+        out = adapter(text, use_va, mask, enabled=enabled)
+        if isinstance(out, tuple):
+            cond_text, cond_mask = out
+        else:
+            cond_text, cond_mask = out, mask
+    else:
+        cond_text, cond_mask = text, mask
+    self_wav = batch.get("self_wav")
+    if not use_rhythm and self_wav is not None:
+        import torch
+        self_wav = (torch.zeros_like(self_wav[0]), torch.zeros_like(self_wav[1]))
+    output = predictions(model, batch["tokens"], (cond_text, cond_mask), self_wav=self_wav)
     valid = output.mask & batch["valid_mask"]
     return audio_token_cross_entropy(output.logits, batch["tokens"], valid, settings["loss_chunk_size"])
 
 
-def evaluate_split(model, adapter, loader, cache, settings, device, dtype, max_batches=0):
+def evaluate_split(model, adapter, loader, cache, settings, device, dtype, use_rhythm=True, max_batches=0):
     import torch
     from emusic.features import prepare_batch
     from emusic.runtime import autocast_context
 
-    adapter.eval()
+    if adapter is not None:
+        adapter.eval()
     model.lm.eval()
     ce_sum = 0.0
     shuf_sum = 0.0
@@ -54,9 +88,13 @@ def evaluate_split(model, adapter, loader, cache, settings, device, dtype, max_b
             shuf_va = torch.roll(batch["va"], shifts=1, dims=0) if bsz > 1 else -batch["va"]
             dis = torch.zeros(bsz, device=device, dtype=torch.bool)
             with autocast_context(device, dtype):
-                v_true = compute_ce_step(model, adapter, batch, settings)
-                v_shuf = compute_ce_step(model, adapter, batch, settings, va=shuf_va)
-                v_neu = compute_ce_step(model, adapter, batch, settings, enabled=dis)
+                v_true = compute_ce_step(model, adapter, batch, settings, use_rhythm=use_rhythm)
+                if adapter is not None:
+                    v_shuf = compute_ce_step(model, adapter, batch, settings, use_rhythm=use_rhythm, va=shuf_va)
+                    v_neu = compute_ce_step(model, adapter, batch, settings, use_rhythm=use_rhythm, enabled=dis)
+                else:
+                    v_shuf = v_true
+                    v_neu = v_true
             t = float(v_true["tokens"])
             ce_sum += float(v_true["ce"]) * t
             shuf_sum += float(v_shuf["ce"]) * t
@@ -80,12 +118,11 @@ def main():
     args = parse_args()
     import torch
     from torch.utils.data import DataLoader
-    from emusic.adapter import NonIntrusiveVAAdapter
-    from emusic.config import load_config, project_path
+    from emusic.config import project_path
     from emusic.data import audio_index, check_audio, condition_audio_index, load_splits, read_annotations, select_rows
     from emusic.engine import collate_rows
     from emusic.features import FeatureCache, prepare_batch
-    from emusic.lora import inject_musicgen_lora, lora_parameters, lora_state_dict
+    from emusic.lora import inject_musicgen_lora, load_lora_state_dict, lora_parameters, lora_state_dict
     from emusic.runtime import atomic_torch_save, autocast_context, load_musicgen, seed_everything
 
     config = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -94,6 +131,21 @@ def main():
         settings["output_dir"] = args.output_dir
     if args.epochs is not None:
         settings["epochs"] = args.epochs
+
+    abl = {
+        "use_va_adapter": True,
+        "use_lora": True,
+        "use_rhythm": True,
+        "adapter_mode": "non_intrusive",
+    }
+    abl.update(config.get("ablation", {}))
+    use_va_adapter = bool(abl["use_va_adapter"])
+    use_lora = bool(abl["use_lora"])
+    use_rhythm = bool(abl["use_rhythm"])
+    adapter_mode = str(abl["adapter_mode"])
+
+    if not use_va_adapter and not use_lora:
+        raise ValueError("At least one of use_va_adapter or use_lora must be True")
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     seed_everything(config["seed"])
@@ -125,22 +177,25 @@ def main():
     check_audio(train_rows + val_rows, cond_files, label="condition audio")
 
     model, dtype = load_musicgen(config, device, training=True)
-    lora_cfg = config["lora"]
-    replaced = inject_musicgen_lora(
-        model,
-        r=lora_cfg["r"],
-        alpha=lora_cfg["alpha"],
-        dropout=lora_cfg["dropout"],
-        target_modules=tuple(lora_cfg["target_modules"]),
-    )
-    adapter = NonIntrusiveVAAdapter(text_dim=model.lm.dim, **config["adapter"]).to(device)
+    lora_cfg = config.get("lora") if use_lora else None
+    replaced = []
+    if use_lora:
+        replaced = inject_musicgen_lora(
+            model,
+            r=lora_cfg["r"],
+            alpha=lora_cfg["alpha"],
+            dropout=lora_cfg["dropout"],
+            target_modules=tuple(lora_cfg["target_modules"]),
+        )
+    adapter = build_adapter(config, model.lm.dim, device)
 
-    n_adapter = sum(p.numel() for p in adapter.parameters() if p.requires_grad)
-    lora_params = list(lora_parameters(model))
+    adapter_params = list(adapter.parameters()) if adapter is not None else []
+    lora_params = list(lora_parameters(model)) if use_lora else []
+    n_adapter = sum(p.numel() for p in adapter_params if p.requires_grad)
     n_lora = sum(p.numel() for p in lora_params)
     log(
-        f"V3 NonIntrusiveVAAdapter={n_adapter:,} params | "
-        f"LoRA({len(replaced)} layers)={n_lora:,} params | "
+        f"Mode={adapter_mode} | use_va={use_va_adapter} use_lora={use_lora} use_rhythm={use_rhythm} | "
+        f"Adapter={n_adapter:,} params | LoRA({len(replaced)} layers)={n_lora:,} params | "
         f"total_trainable={n_adapter + n_lora:,} | dtype={dtype}"
     )
 
@@ -159,13 +214,13 @@ def main():
     total_steps = steps_per_epoch * settings["epochs"]
     warmup_steps = int(settings.get("warmup_steps", 200))
 
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": list(adapter.parameters()), "lr": settings["lr"]},
-            {"params": lora_params, "lr": settings.get("lora_lr", settings["lr"] * 0.5)},
-        ],
-        weight_decay=settings["weight_decay"],
-    )
+    param_groups = []
+    if adapter_params:
+        param_groups.append({"name": "adapter", "params": adapter_params, "lr": settings["lr"]})
+    if lora_params:
+        param_groups.append({"name": "lora", "params": lora_params, "lr": settings.get("lora_lr", settings["lr"] * 0.5)})
+
+    optimizer = torch.optim.AdamW(param_groups, weight_decay=settings["weight_decay"])
 
     def lr_lambda(step):
         if step < warmup_steps:
@@ -174,25 +229,54 @@ def main():
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-    all_trainable = list(adapter.parameters()) + lora_params
+    all_trainable = adapter_params + lora_params
 
     writer = None
     if settings.get("tensorboard", True):
         from torch.utils.tensorboard import SummaryWriter
         writer = SummaryWriter(log_dir=str(out_dir / "tensorboard"))
 
+    start_epoch = 1
     best_val_ce = float("inf")
     bad_epochs = 0
     history = []
     global_step = 0
     va_drop = float(settings.get("va_dropout", 0.1))
 
-    for epoch in range(1, settings["epochs"] + 1):
-        adapter.train()
+    latest_path = out_dir / "latest.pt"
+    if not args.no_resume and latest_path.is_file():
+        ckpt = torch.load(latest_path, map_location="cpu")
+        if adapter is not None and ckpt.get("adapter") is not None:
+            adapter.load_state_dict(ckpt["adapter"])
+        if use_lora and ckpt.get("lora") is not None:
+            load_lora_state_dict(model, ckpt["lora"])
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        if "scheduler" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler"])
+        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        global_step = int(ckpt.get("global_step", 0))
+        best_val_ce = float(ckpt.get("best_val_ce", float("inf")))
+        bad_epochs = int(ckpt.get("bad_epochs", 0))
+        hist_path = out_dir / "history.json"
+        if hist_path.is_file():
+            history = json.loads(hist_path.read_text(encoding="utf-8"))
+        log(f"RESUMED from {latest_path} at epoch={start_epoch} global_step={global_step} best_val_ce={best_val_ce:.4f}")
+        if start_epoch > settings["epochs"] or bad_epochs >= settings["early_stopping_patience"]:
+            log("Already finished according to checkpoint state; exiting cleanly.")
+            if writer is not None:
+                writer.close()
+            return
+
+    for epoch in range(start_epoch, settings["epochs"] + 1):
+        seed_everything(config["seed"] + epoch)
+        if adapter is not None:
+            adapter.train()
         model.lm.eval()
-        for m in model.lm.modules():
-            if hasattr(m, "lora_A"):
-                m.train()
+        if use_lora:
+            for m in model.lm.modules():
+                if hasattr(m, "lora_A"):
+                    m.train()
 
         optimizer.zero_grad(set_to_none=True)
         ep_ce_sum = 0.0
@@ -203,9 +287,9 @@ def main():
         for idx, items in enumerate(train_loader, start=1):
             batch = prepare_batch(items, cache, device, dtype)
             bsz = batch["va"].shape[0]
-            enabled = (torch.rand(bsz, device=device) >= va_drop) if va_drop > 0 else None
+            enabled = (torch.rand(bsz, device=device) >= va_drop) if (use_va_adapter and va_drop > 0) else None
             with autocast_context(device, dtype):
-                vals = compute_ce_step(model, adapter, batch, settings, enabled=enabled)
+                vals = compute_ce_step(model, adapter, batch, settings, use_rhythm=use_rhythm, enabled=enabled)
                 loss = vals["ce"] / grad_accum
             loss.backward()
 
@@ -225,16 +309,11 @@ def main():
 
                 if global_step == 1 or global_step % settings["log_every"] == 0:
                     cur_ce = step_ce / max(step_tok, 1.0)
-                    lr_a = optimizer.param_groups[0]["lr"]
-                    lr_l = optimizer.param_groups[1]["lr"]
-                    log(
-                        f"epoch={epoch} step={global_step} ce={cur_ce:.5f} "
-                        f"lr_ad={lr_a:.2e} lr_lora={lr_l:.2e} grad_norm={grad_norm:.4f}"
-                    )
+                    lr_parts = " ".join(f"lr_{g['name']}={g['lr']:.2e}" for g in optimizer.param_groups)
+                    log(f"epoch={epoch} step={global_step} ce={cur_ce:.5f} {lr_parts} grad_norm={grad_norm:.4f}")
                     if writer is not None:
                         writer.add_scalar("train/ce", cur_ce, global_step)
                         writer.add_scalar("train/grad_norm", grad_norm, global_step)
-                        writer.add_scalar("train/lr_adapter", lr_a, global_step)
                 step_ce = 0.0
                 step_tok = 0.0
 
@@ -243,7 +322,8 @@ def main():
 
         train_ce = ep_ce_sum / max(ep_tok_sum, 1.0)
         val_metrics = evaluate_split(
-            model, adapter, val_loader, cache, settings, device, dtype, max_batches=args.max_val_batches
+            model, adapter, val_loader, cache, settings, device, dtype,
+            use_rhythm=use_rhythm, max_batches=args.max_val_batches,
         )
         improved = val_metrics["ce"] < best_val_ce - settings["early_stopping_min_delta"]
         if improved:
@@ -277,19 +357,25 @@ def main():
             f"val_neu={vneu:.4f} val_shuf={vshuf:.4f} va_gap={vgap:+.4f} bad={bad_epochs}"
         )
 
-        ckpt = {
-            "architecture": "non_intrusive_va_lora_v3",
+        best_ckpt = {
+            "architecture": f"v3_{adapter_mode}",
+            "ablation": abl,
             "epoch": epoch,
             "global_step": global_step,
-            "adapter_settings": adapter.settings,
-            "adapter": adapter.state_dict(),
+            "adapter_settings": adapter.settings if adapter is not None else None,
+            "adapter": adapter.state_dict() if adapter is not None else None,
             "lora_settings": lora_cfg,
-            "lora": lora_state_dict(model),
+            "lora": lora_state_dict(model) if use_lora else None,
             "val": val_metrics,
+            "best_val_ce": best_val_ce,
+            "bad_epochs": bad_epochs,
         }
-        atomic_torch_save(ckpt, out_dir / "latest.pt")
+        latest_ckpt = dict(best_ckpt)
+        latest_ckpt["optimizer"] = optimizer.state_dict()
+        latest_ckpt["scheduler"] = scheduler.state_dict()
+        atomic_torch_save(latest_ckpt, latest_path)
         if improved:
-            atomic_torch_save(ckpt, out_dir / "best.pt")
+            atomic_torch_save(best_ckpt, out_dir / "best.pt")
 
         if args.max_steps and global_step >= args.max_steps:
             break

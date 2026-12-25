@@ -9,3 +9,7 @@ models/
 *.wav
 .docx
 data/va_cf/
+*.mid
+*.mp3
+*.flac
+*.mp4

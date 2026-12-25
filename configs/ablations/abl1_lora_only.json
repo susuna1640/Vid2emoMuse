@@ -1,0 +1,77 @@
+{
+  "seed": 42,
+  "data": {
+    "csv": "data/va_cf/annotations.csv",
+    "audio_dir": "/home/lxm/Dataset/target_wav",
+    "splits": "data/va_cf/splits.json",
+    "cache_dir": "data/va_cf/feature_cache",
+    "ratios": [
+      0.8,
+      0.1,
+      0.1
+    ],
+    "duration": 30.0,
+    "condition_audio_dir": "/home/lxm/Dataset/condition_wav",
+    "condition_suffix": "_condition"
+  },
+  "model": {
+    "musicgen": "models/musicgen-melody",
+    "t5": "models/t5-base",
+    "precision": "bf16",
+    "checkpointing": "torch",
+    "disable_demucs": true
+  },
+  "adapter": {
+    "hidden_dim": 512,
+    "num_layers": 2,
+    "num_heads": 8,
+    "ffn_multiplier": 4,
+    "dropout": 0.1,
+    "emotion_num_tokens": 4,
+    "emotion_num_frequencies": 16,
+    "emotion_mlp_multiplier": 2,
+    "emotion_dropout": 0.1,
+    "output_scale": 1.0
+  },
+  "lora": {
+    "r": 8,
+    "alpha": 16.0,
+    "dropout": 0.05,
+    "target_modules": [
+      "out_proj",
+      "linear1",
+      "linear2"
+    ]
+  },
+  "training": {
+    "output_dir": "checkpoints/abl1_lora_only",
+    "epochs": 6,
+    "batch_size": 1,
+    "gradient_accumulation": 4,
+    "lr": 0.0001,
+    "lora_lr": 5e-05,
+    "warmup_steps": 200,
+    "weight_decay": 0.01,
+    "max_grad_norm": 1.0,
+    "va_dropout": 0.1,
+    "loss_chunk_size": 256,
+    "log_every": 20,
+    "num_workers": 0,
+    "tensorboard": true,
+    "early_stopping_patience": 3,
+    "early_stopping_min_delta": 0.0005
+  },
+  "generation": {
+    "duration": 15.0,
+    "cfg_coef": 3.0,
+    "temperature": 1.0,
+    "top_k": 250,
+    "seed": 1234
+  },
+  "ablation": {
+    "use_va_adapter": false,
+    "use_lora": true,
+    "use_rhythm": true,
+    "adapter_mode": "non_intrusive"
+  }
+}
